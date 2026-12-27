@@ -25,6 +25,25 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+## Optional `--ablate` (this fork)
+
+This fork of [Makdok/antchonk](https://github.com/Makdok/antchonk) v0.3 adds optional runtime refusal-direction steering. The direction file format is the one used by [mw00/project-maya](https://github.com/mw00/project-maya) (GGUF, tensor `direction.1`, metadata `maya.ablate.scale`).
+
+Usage, passed to the engine:
+
+~~~text
+--ablate <path-to-refusal-direction.gguf>
+~~~
+
+Optional `--ablate-scale <float>` overrides the file's `maya.ablate.scale` (1.75 in the Maya file for this model).
+
+On each block, the mixer output and the FFN output are projected before the residual write: `y <- y - scale * (y · v) * v`. Without `--ablate`, the original path is unchanged. CUDA only. Speculative decode is disabled while `--ablate` is active.
+
+Build note: on Windows with CUDA 13.5 and MSVC, pass `/Zc:preprocessor` to the host compiler (or add it in `CMakeLists.txt` under `MSVC`).
+
+Verified on an RTX 5060 Laptop 8 GB with 32 GB RAM, using `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf`. Source only; this fork does not publish a prebuilt `.exe`.
+
+
 ## Models
 
 <details>

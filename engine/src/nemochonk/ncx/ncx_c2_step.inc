@@ -52,6 +52,7 @@ struct Engine::C2Step {
 
 bool Engine::c2_ready(int M) {
     static const bool wanted = !std::getenv("NCX_C2_STEP") || std::atoi(std::getenv("NCX_C2_STEP")) != 0;
+    if (ablate_active()) return false;  // ablate: the step graphs write residuals inside their kernels; use forward()'s projecting write path
     if (!wanted || !pack.is_gguf || tier.full || tier.direct_pin || peer || !cpool || !cpu_experts_on || !early_on || !d_tab_all || !stc || tier.nhot_active <= 0) return false;
     if (pp_on || img_active || prof || record_hist != (M > 1) || route_trace || tap_cb || sub_cb || !taps_dir.empty() || f16tc) return false;
     if (M < 1 || M > ncx::c2::ROWS || M > Tmax || M > logit_rows || idx_scores_elems < (size_t)M * (((size_t)max_ctx + 3) & ~(size_t)3)) return false;

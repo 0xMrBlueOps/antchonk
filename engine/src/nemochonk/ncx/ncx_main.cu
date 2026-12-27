@@ -287,6 +287,141 @@ static uint16_t f2bf(float f) {
 namespace {
 
 constexpr int H = 3072, R = 3, VOCAB = 262144, LAT = 768, IDIM = 4096, NEXP = 512, TOPK = 10;
+
+// ---- refusal-direction ablation (--ablate FILE [--ablate-scale N]), matching Project Maya's --ablate --------------
+// Loads a direction file (GGUF, general.architecture "controlvector": one F32 tensor direction.1 of H floats, and the
+// file's maya.ablate.scale) and projects it out of every block's mixer output and FFN output right before the wide
+// residual write: y <- y - scale * (y . v) * v.  The projection is linear, so the two parts of a MoE update (routed
+// and shared) are projected separately before they are summed.  The fused write shortcuts (gemv epilogue write,
+// launch_lin_residual, launch_wide / launch_wide_step deferred writes, the c2 step graphs) are bypassed while it is
+// on, so every branch output sits in its buffer first.  Without --ablate nothing below changes a code path.
+static bool g_ablate_on = false;
+static float g_ablate_scale_arg = -1.0f;   // < 0: the file's maya.ablate.scale
+static float g_ablate_scale = 0.0f;        // the scale in use once the file is loaded
+static float* g_ablate_dir = nullptr;      // [H] float32 on the GPU
+
+static bool ablate_active() { return g_ablate_on && g_ablate_dir != nullptr; }
+
+#if !defined(STRATA_USE_HIP)
+// y[t] -= scale * (y[t] . r) * r for the T rows of y [T, dim] (bf16); r [dim] float32 (the unit direction)
+__global__ void __launch_bounds__(256) k_ablate_out(bf16* __restrict__ y, const float* __restrict__ r, float scale, int dim) {
+    __shared__ float red[256];
+    y += (size_t)blockIdx.x * (size_t)dim;
+    float d = 0.0f;
+    for (int e = threadIdx.x; e < dim; e += 256) d += r[e] * __bfloat162float(y[e]);
+    red[threadIdx.x] = d;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {  // fixed tree: the same bits on every device of a kind
+        if (threadIdx.x < (unsigned)o) red[threadIdx.x] += red[threadIdx.x + o];
+        __syncthreads();
+    }
+    const float a = scale * red[0];
+    for (int e = threadIdx.x; e < dim; e += 256) {
+        const float v = __bfloat162float(y[e]) - a * r[e];
+        y[e] = __float2bfloat16(v);
+    }
+}
+
+static void ablate_project(bf16* y, int T, cudaStream_t st) {
+    if (!ablate_active() || y == nullptr || T <= 0) return;
+    k_ablate_out<<<T, 256, 0, st>>>(y, g_ablate_dir, g_ablate_scale, H);
+}
+
+// minimal GGUF v2/v3 reader for the direction file: the first "direction*" tensor (F32 [H]) and maya.ablate.scale
+static bool ablate_load(const std::string& path, float scale_arg, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open " + path; return false; }
+    std::vector<unsigned char> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const size_t n = d.size();
+    auto need = [&](size_t off, size_t len) { return off <= n && n - off >= len; };
+    auto u32 = [&](size_t off) { uint32_t v; std::memcpy(&v, d.data() + off, 4); return v; };
+    auto u64 = [&](size_t off) { uint64_t v; std::memcpy(&v, d.data() + off, 8); return v; };
+    auto f32 = [&](size_t off) { float v; std::memcpy(&v, d.data() + off, 4); return v; };
+    if (n < 24 || std::memcmp(d.data(), "GGUF", 4) != 0) { err = "not a GGUF file: " + path; return false; }
+    const uint32_t ver = u32(4);
+    if (ver < 2 || ver > 3) { err = "unsupported GGUF version " + std::to_string(ver) + " in " + path; return false; }
+    const uint64_t nt = u64(8), nkv = u64(16);
+    size_t off = 24;
+    auto str = [&](size_t& o, std::string& s) -> bool {
+        if (!need(o, 8)) return false;
+        const uint64_t len = u64(o);
+        o += 8;
+        if (!need(o, (size_t)len)) return false;
+        s.assign(reinterpret_cast<const char*>(d.data() + o), (size_t)len);
+        o += (size_t)len;
+        return true;
+    };
+    auto skip_typed = [&](size_t& o, uint32_t t, auto&& self) -> bool {
+        switch (t) {
+            case 0: case 1: case 7: { if (!need(o, 1)) return false; o += 1; return true; }
+            case 2: case 3: { if (!need(o, 2)) return false; o += 2; return true; }
+            case 4: case 5: case 6: { if (!need(o, 4)) return false; o += 4; return true; }
+            case 10: case 11: case 12: { if (!need(o, 8)) return false; o += 8; return true; }
+            case 8: { std::string s; return str(o, s); }
+            case 9: {
+                if (!need(o, 12)) return false;
+                const uint32_t et = u32(o);
+                const uint64_t cnt = u64(o + 4);
+                o += 12;
+                for (uint64_t i = 0; i < cnt; ++i) if (!self(o, et, self)) return false;
+                return true;
+            }
+            default: return false;
+        }
+    };
+    float kv_scale = -1.0e30f;
+    uint64_t alignment = 32;
+    for (uint64_t i = 0; i < nkv; ++i) {
+        std::string k;
+        if (!str(off, k) || !need(off, 4)) { err = "truncated GGUF metadata in " + path; return false; }
+        const uint32_t t = u32(off);
+        off += 4;
+        if (k == "maya.ablate.scale" && t == 6 && need(off, 4)) kv_scale = f32(off);
+        if (k == "general.alignment" && t == 4 && need(off, 4)) alignment = u32(off);
+        if (!skip_typed(off, t, skip_typed)) { err = "unsupported GGUF metadata type " + std::to_string(t) + " for " + k + " in " + path; return false; }
+    }
+    bool found = false;
+    uint64_t nd = 0, d0 = 0, toff = 0;
+    uint32_t ttype = 999;
+    for (uint64_t i = 0; i < nt; ++i) {
+        std::string name;
+        if (!str(off, name) || !need(off, 4)) { err = "truncated GGUF tensor info in " + path; return false; }
+        const uint32_t ndim = u32(off);
+        off += 4;
+        if (!need(off, (size_t)ndim * 8 + 12)) { err = "truncated GGUF tensor info in " + path; return false; }
+        const uint64_t first = ndim ? u64(off) : 0;
+        off += (size_t)ndim * 8;
+        const uint32_t tt = u32(off);
+        off += 4;
+        const uint64_t o2 = u64(off);
+        off += 8;
+        if (!found && name.rfind("direction", 0) == 0) { found = true; nd = ndim; d0 = first; ttype = tt; toff = o2; }
+    }
+    if (!found) { err = "no direction tensor in " + path; return false; }
+    if (nd != 1 || d0 != (uint64_t)H) { err = "direction tensor is [" + std::to_string((unsigned long long)d0) + "] with " + std::to_string(nd) + " dims, expected [" + std::to_string(H) + "] x 1"; return false; }
+    if (ttype != 0) { err = "direction tensor is not F32 (GGUF type " + std::to_string(ttype) + ")"; return false; }
+    const uint64_t al = alignment ? alignment : 32;
+    const uint64_t data0 = ((uint64_t)off + al - 1) / al * al;
+    const uint64_t dpos = data0 + toff;
+    if (!need((size_t)dpos, sizeof(float) * (size_t)H)) { err = "direction data is past the end of " + path; return false; }
+    if (scale_arg >= 0.0f) g_ablate_scale = scale_arg;
+    else if (kv_scale > -1.0e29f) g_ablate_scale = kv_scale;
+    else { err = "no --ablate-scale and no maya.ablate.scale in " + path; return false; }
+    std::vector<float> host((size_t)H);
+    std::memcpy(host.data(), d.data() + dpos, sizeof(float) * (size_t)H);
+    double nrm = 0.0;
+    for (float v : host) nrm += (double)v * (double)v;
+    CK(cudaMalloc(&g_ablate_dir, sizeof(float) * (size_t)H));
+    CK(cudaMemcpy(g_ablate_dir, host.data(), sizeof(float) * (size_t)H, cudaMemcpyHostToDevice));
+    g_ablate_on = true;
+    std::fprintf(stderr, "[ncx] ablate: direction loaded from %s (%d floats, |v|=%.4f, scale %.3f) - every block's mixer and FFN outputs are projected before the residual write\n",
+                 path.c_str(), H, std::sqrt(nrm), g_ablate_scale);
+    return true;
+}
+#else
+static bool ablate_load(const std::string&, float, std::string& err) { err = "--ablate is not built for HIP"; return false; }
+static void ablate_project(bf16*, int, cudaStream_t) {}
+#endif
 constexpr int HIST_SLOTS = 8;  // nc-fastmtp: verify windows of up to 8 rows
 constexpr int GDP_HEADS = 24, GDP_QK = 128, GDP_V = 64, GDP_HH = 3;
 constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GDP_HEADS * GDP_HH * GDP_V, DG = GDP_HEADS * GDP_V;
@@ -1567,6 +1702,14 @@ struct Engine {
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !pack.is_gguf && !sub_cb && !peer && !acfg.trunk_dp; }
     void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
+        if (ablate_active()) {  // no fused write: the branch output lands in its buffer, is projected, then written
+            if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf);
+            ablate_project(ybuf, T, st);
+            if (extra) ablate_project(const_cast<bf16*>(extra), T, st);
+            if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            return;
+        }
         if (!pack.is_gguf && !w.bf && !w.is_qsub() && !w.is_iq() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
@@ -4309,7 +4452,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     // The write of a branch waits for the next read of the same rows: one launch does both and the streams are read once (ncx_c2_dsa_pp.hpp).  So that
     // it does not have to wait for the other chunks, each chunk goes at once from the end of a MoE layer (B3) to the router and the mixer of the
     // next one (B1); every layer still sees the chunks in order.  NCX_C2_DPP=0: the former launches in the former order.
-    const bool wide = pack.is_gguf && R == 3 && (H & 3) == 0 && ncx::c2::dpp_on();
+    const bool wide = pack.is_gguf && R == 3 && (H & 3) == 0 && ncx::c2::dpp_on() && !ablate_active();
     ncx::c2::WideWrite pw;
     bool pw_on = false;
     auto rows_of = [&](int c) { return std::min(C, M_tot - c * C); };
@@ -4321,7 +4464,13 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     };
     auto write_wide = [&](int c, const bf16* u, const bf16* extra, const float* wp, const float* rp) {
         if (fused(c)) { pw = {u, extra, wp, rp}; pw_on = true; }
-        else nc_wide_write(d_streams, u, extra, wp, rp, MAX_FORGET, rows_of(c), H, R, st, pack.is_gguf);
+        else {
+            if (ablate_active()) {  // ablate: both parts of the update are projected before the wide write
+                ablate_project(const_cast<bf16*>(u), rows_of(c), st);
+                if (extra) ablate_project(const_cast<bf16*>(extra), rows_of(c), st);
+            }
+            nc_wide_write(d_streams, u, extra, wp, rp, MAX_FORGET, rows_of(c), H, R, st, pack.is_gguf);
+        }
     };
     // the input of the shared expert, read with the write of the mixer, waits for the routed experts here (chunks 0 to 2; the others read it in B3)
     bf16* const ffn_at[3] = {d_ffn_in, d_ffn_out, d_emb};
@@ -5420,8 +5569,8 @@ void Engine::forward(const int* ids, int T) {
     int bi = 0;
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const bool wstep_env = !std::getenv("NCX_WIDE_STEP") || std::atoi(std::getenv("NCX_WIDE_STEP")) != 0;
-    const bool wide = pack.is_gguf && T > 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !peer && dbgp == 0 && !spec_on && ncx::c2::dpp_on();  // the same with ncx_c2_dsa_pp.hpp
-    const bool use_wstep = wide || (!pack.is_gguf && wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on);
+    const bool wide = !ablate_active() && pack.is_gguf && T > 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !peer && dbgp == 0 && !spec_on && ncx::c2::dpp_on();  // the same with ncx_c2_dsa_pp.hpp
+    const bool use_wstep = !ablate_active() && (wide || (!pack.is_gguf && wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on));
     struct PendingWrite {
         const bf16* u0 = nullptr;
         const bf16* u1 = nullptr;
@@ -5705,7 +5854,10 @@ void Engine::forward(const int* ids, int T) {
             }
         } else if (l.ffn == 2 && sh_early_done) {
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            else {
+                if (ablate_active()) { ablate_project(d_routed_out, T, st); ablate_project(d_shared_out, T, st); }
+                nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            }
             hts(3);
         } else if (l.ffn == 2) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -5736,7 +5888,10 @@ void Engine::forward(const int* ids, int T) {
                 }
             }
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            else if (late_write) {
+                if (ablate_active()) { ablate_project(d_routed_out, T, st); ablate_project(d_shared_out, T, st); }
+                nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            }
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
         hts(6);
@@ -6044,7 +6199,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
+    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg, ablate_path;
     bool info_kv = false;
     bool vision_gpu = false;
     bool kv_arg_set = false;
@@ -6114,6 +6269,8 @@ int main(int argc, char** argv) {
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
         else if (a == "--max-ctx") nx();  // read by the Python server only (the context it announces before READY)
+        else if (a == "--ablate") ablate_path = nx();  // refusal-direction steering: GGUF direction file (Maya's --ablate format)
+        else if (a == "--ablate-scale") g_ablate_scale_arg = (float)std::atof(nx().c_str());  // override the file's maya.ablate.scale
         else if (cmd == "serve" && a != "--serve") { std::fprintf(stderr, "[ncx] unknown option: %s\n", a.c_str()); return 2; }
     }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
@@ -6261,6 +6418,10 @@ int main(int argc, char** argv) {
         ctx = ctx_need;
     }
     if (!e.load(model, ctx, tmax)) return 1;
+    if (!ablate_path.empty()) {  // load the refusal direction onto the GPU now that the CUDA context of the engine is up
+        std::string aerr;
+        if (!ablate_load(ablate_path, g_ablate_scale_arg, aerr)) { std::fprintf(stderr, "[ncx] --ablate: %s\n", aerr.c_str()); return 1; }
+    }
     tmax = e.Tmax;  // propagate any tight-VRAM long-context Tmax clamp (e.g., 512 -> 256 at 128K, #11238)
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) {
         std::fprintf(stderr, "[ncx] WARNING: drafter failed to load (%s); continuing without speculative drafting\n", dmtp_path.c_str());
@@ -6292,6 +6453,7 @@ int main(int argc, char** argv) {
             if (loc_tot_p > 0.0) local_covered_hit = loc_res_p / loc_tot_p;
         }
         g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
+        if (g_ablate_on && g_serve_spec) { std::fprintf(stderr, "[ncx] ablate: speculative decode off while the direction is projected out\n"); g_serve_spec = 0; }
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
