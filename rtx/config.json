@@ -18,7 +18,7 @@
   },
   "engine_env": {
     "NCX_CPU_ISA": "avx2",
-    "NCX_RAM_KEEP_GIB": "4.5",
+    "NCX_RAM_KEEP_GIB": "10",
     "NCX_SCRATCH_MAX": "16",
     "NCX_PP_STAGE": "128,512",
     "NCX_PP_LM_MAX": "32768",
@@ -27,5 +27,16 @@
     "NCX_SPEC_SAMPLED": "1",
     "NCX_KV_MARGIN_MIB": "256"
   },
-  "engine_args": ["--kv", "bf16", "--tmax", "64", "--spec", "1", "--vram-reserve-mib", "1024"]
+  "engine_args": [
+    "--kv",
+    "bf16",
+    "--tmax",
+    "64",
+    "--spec",
+    "1",
+    "--vram-reserve-mib",
+    "1024",
+    "--ablate",
+    "..\\data\refusal-direction.gguf"
+  ]
 }

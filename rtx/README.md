@@ -92,6 +92,30 @@ Only this PC can reach it. It is ready in 15 to 90 seconds. One request at a tim
 
 `pictures` says how pictures are read. With `auto`, the picture reader stays on the disk, and the card takes it from there for each picture, then gives the room back: the model has as much memory as without it. On my RTX 5060, a 1280 x 720 screenshot takes about 6 seconds with a short answer, 3 of them to read it, and a picture of 1540 x 1155 about 12. Larger ones are reduced first. `gpu` keeps the reader on the card: it takes the place of about 2 GB of experts, and saves 0.03 to 0.15 s per picture. `cpu` reads them on the processor: 1.7 GB of RAM, and 1 min 45 for the larger picture (Ryzen 7 5700X).
 
+`engine_env.NCX_RAM_KEEP_GIB` is the host RAM the engine leaves free when it loads the experts: this fork ships **10**, tuned for a 32 GB PC that also reads pictures (the on-demand reader needs host RAM beside the model). With more RAM, a lower value pins more experts and is faster; with less, raise it.
+
+## Vision (pictures, the Pixtral shard)
+
+This fork keeps Strata's picture reader (`--vision <NemoChonk-Nano-95B-A7B-Vision.strata> --vision-mode <place>`, the `pictures` setting, `-NoPictures`). The refusal-direction steering (`--ablate`) runs on the same forward pass, image tokens included, so vision and steering can be on together.
+
+**Where the shard comes from.** The picture reader is a separate 1.7 GB file of the Strata release, `NemoChonk-Nano-95B-A7B-Vision.strata`, from [strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) (`resolve/main/NemoChonk-Nano-95B-A7B-Vision.strata`). Its size and SHA-256 (`61441ddc…7259bf`) are pinned in `rtx/models.json`; check the file against that pin (`Get-FileHash`) — a wrong or cut shard loads and then decodes garbage.
+
+**How to enable it.**
+- Easiest: `setup.ps1 -Download` — it fetches the shard next to the model, writes its path into `local.json` (`pictures`), and keeps the rest of the setup as usual.
+- By hand: put the shard in `rtx\models`, copy `rtx\local.example.json` to `rtx\data\local.json` and replace every `<...>` placeholder with absolute paths of the PC (`<models folder>` becomes e.g. `D:\models`) and the card values from `nvidia-smi`; `pictures` then holds the shard's absolute path. `local.json` is gitignored, so it never ships.
+- `config.json` keeps `"pictures": "auto"`; `start.ps1` then adds `--vision <shard> --vision-mode demand`. Check the result: `curl.exe -s http://127.0.0.1:8093/health` must say `"images": true`.
+- Without the shard in `local.json`, `start.ps1` starts text-only and image requests are refused; `-NoPictures` (or `start.ps1 -NoPictures`) does the same for one start.
+- On an 8 GB card the reader runs on demand and RAM is the limit, not VRAM: leave RAM free before the first picture, and prefer `-NoPictures` when only text is needed.
+
+## Ablation (refusal direction)
+
+`config.json` ships `--ablate ..\data\refusal-direction.gguf` (relative to `rtx\engine`, so the file belongs in `rtx\data\refusal-direction.gguf`). Each block's mixer and FFN output is then projected against that unit direction at `maya.ablate.scale` (1.75 in the sample file) before the residual write: refusals drop while the model keeps its voice. The projection runs on the same forward pass as vision — both can be on.
+
+- Get the file: it is a control-vector GGUF from the refusal-direction fitter, `tools/ablate_fit.py` of [Project Maya](https://github.com/mw00/project-maya) (`prompts`, `probe`, `collect`, `fit`). Any compatible file works: one `direction.1` F32 tensor of `nemochonk.embedding_length` (3,072) floats, with `maya.ablate.scale` metadata.
+- Put it at `rtx\data\refusal-direction.gguf`, or point `--ablate` somewhere else (absolute paths are fine). Without the file the engine refuses to start; to run unsteered, drop the two arguments.
+- `--ablate-scale N` overrides the scale per start (`0` = off): higher projects more, at a slight cost on long answers.
+- The engine turns speculative decoding off by itself while the direction is projected out (`ablate: speculative decode off …`); that is expected and costs some speed.
+
 ## Check and measure
 
 ```powershell

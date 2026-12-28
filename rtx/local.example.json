@@ -1,0 +1,11 @@
+{
+  "model": "<models folder>\\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+  "id": "IQ2_S",
+  "experts_gib": 27.7,
+  "drafter": "",
+  "pictures": "<models folder>\\NemoChonk-Nano-95B-A7B-Vision.strata",
+  "folder": "<models folder>",
+  "card": "<card name from nvidia-smi>",
+  "card_gib": 8,
+  "ram_gib": 32
+}

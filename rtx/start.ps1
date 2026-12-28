@@ -29,6 +29,7 @@ $stop = "powershell -ExecutionPolicy Bypass -File `"$Here\stop.ps1`""
 # --- Can it start?
 $local = if (Test-Path -LiteralPath $LocalFile) { Read-Json $LocalFile }
 if (-not $local -or -not $local.card_gib -or -not (Test-Path -LiteralPath $VenvPython) -or -not (Test-Path -LiteralPath (Join-Path $Tokenizer 'tokenizer.json'))) { Write-Output 'Run setup.ps1 first (see README.md).'; exit 1 }
+$Engine = Join-Path $EngineDir 'antchonk-ablate.exe'   # this fork: the steering build, never the stock antchonk.exe
 $pictures = if ($NoPictures) { '' } else { "$($local.pictures)" }
 $drafter = if (Test-Drafter $Settings.drafter $local.card_gib) { "$($local.drafter)" } else { '' }
 if ("$($Settings.drafter)" -in 'on', 'true' -and -not $drafter) { Write-Output 'NOTE: "drafter" is on in config.json, but its file is not there. To take it: setup.ps1 -Download' }
