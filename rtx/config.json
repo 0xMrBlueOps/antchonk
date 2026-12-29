@@ -37,6 +37,6 @@
     "--vram-reserve-mib",
     "1024",
     "--ablate",
-    "..\\data\refusal-direction.gguf"
+    "..\\data\\refusal-direction.gguf"
   ]
 }
