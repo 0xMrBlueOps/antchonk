@@ -11,7 +11,7 @@ $StateFile = Join-Path $Data 'state.json'
 $Tokenizer = Join-Path $Data 'tokenizer'
 $ServerLog = Join-Path $Data 'server.log'
 $EngineLog = Join-Path $Data 'engine.log'
-$CudaDlls = 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'
+$CudaDlls = if (Test-Path -LiteralPath (Join-Path $EngineDir 'cudart64_13.dll')) { 'cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll' } else { 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll' }   # CUDA 13 names first, 12.9 names for older builds
 $TrunkGiB = 4.5          # of the card: the part of the model that is always there, a context of some 40,000 tokens, and 1 GiB left to Windows
 
 # The cards, in the order of nvidia-smi: name, memory in GiB, compute capability, driver. $null without nvidia-smi

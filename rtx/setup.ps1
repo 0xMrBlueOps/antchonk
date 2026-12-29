@@ -51,6 +51,7 @@ $guard = try { "$((Get-MpComputerStatus -ErrorAction Stop).SmartAppControlState)
 if ($guard -eq 'On') { Write-Output 'WARNING: Smart App Control is on. It blocks programs that are not signed, and this engine is not. See README.md, "When something goes wrong".' }
 
 # --- The engine, before a long download
+$Engine = Join-Path $EngineDir 'antchonk-ablate.exe'   # this fork: the steering build, never the stock antchonk.exe
 if (-not (Test-Path -LiteralPath $Engine)) { Stop-Setup "No engine in $EngineDir.`n         Take the ready-made zip from the Releases page of this repository, or build it: .\build.ps1 (see README.md)." }
 $arch = if (Test-Path -LiteralPath $ArchFile) { "$(Get-Content -LiteralPath $ArchFile -TotalCount 1)".Trim() } else { '120a' }
 $needs = $arch -split '[^0-9a-z]+' | ForEach-Object { ($_ -replace '^(\d+)(\d)[a-z]?$', '$1.$2') -as [version] } | Where-Object { $_ } | Sort-Object | Select-Object -First 1
