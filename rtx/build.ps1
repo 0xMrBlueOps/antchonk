@@ -68,7 +68,7 @@ $ErrorActionPreference = 'Stop'
 
 # --- The engine and the CUDA libraries, where start.ps1 looks for them; the test programs stay in the build folder, with the libraries too
 New-Item -ItemType Directory -Force $EngineDir | Out-Null
-foreach ($d in $CudaDlls) { foreach ($to in $EngineDir, $build) { if (-not (Test-Path -LiteralPath (Join-Path $to $d))) { Copy-Item -LiteralPath (Join-Path $Cuda "bin\$d") -Destination $to } } }
+foreach ($d in $CudaDlls) { foreach ($to in $EngineDir, $build) { if (-not (Test-Path -LiteralPath (Join-Path $to $d))) { $src = if (Test-Path -LiteralPath (Join-Path $Cuda "bin\x64\$d")) { Join-Path $Cuda "bin\x64\$d" } else { Join-Path $Cuda "bin\$d" }; Copy-Item -LiteralPath $src -Destination $to } } }   # CUDA 13 puts them in bin\x64, older toolkits in bin
 if ($Target -contains 'ncx') { Copy-Item -LiteralPath (Join-Path $build 'ncx.exe') -Destination $Engine -Force; [IO.File]::WriteAllText($ArchFile, "$Arch`n"); Write-Output "Engine: $Engine, SHA-256 $((Get-FileHash -LiteralPath $Engine -Algorithm SHA256).Hash.ToLower())" }
 foreach ($t in $Target | Where-Object { $_ -ne 'ncx' }) { Write-Output "Built: $(Join-Path $build "$t.exe")" }
 exit 0
